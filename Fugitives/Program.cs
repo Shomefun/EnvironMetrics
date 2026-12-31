@@ -1,4 +1,5 @@
-﻿using Fugitives_extraction.Models;
+﻿using DocumentFormat.OpenXml.Bibliography;
+using Fugitives_extraction.Models;
 using Fugitives_extraction.Services;
 using Fugitives_Extraction.Models;
 using Microsoft.Extensions.Configuration;
@@ -13,17 +14,33 @@ var configuration = new ConfigurationBuilder()
     .AddJsonFile("appsettings.json", optional: false)
     .Build();
 
+// ---------- Serilog Setup ----------
+
+var runId = $"{DateTime.Now:yyyyMMdd-HHmmss-fff}";
+
+var logPath = Path.Combine(
+
+    "Logs",
+
+    $"Fugitives-extraction-{runId}.log");
+
+
+
 Log.Logger = new LoggerConfiguration()
-    .MinimumLevel.Information()
-    .Enrich.FromLogContext()
-    .WriteTo.Console()
-    .WriteTo.File(
-        "Logs/stationary-extraction.log",
-        rollingInterval: RollingInterval.Day,
-        retainedFileCountLimit: 30,
+
+     .MinimumLevel.Information()
+    .WriteTo.Console(
         outputTemplate:
-            "{Timestamp:yyyy-MM-dd HH:mm:ss.fff} [{Level:u3}] " +
-            "{Message:lj}{NewLine}{Exception}")
+            "{Timestamp:yyyy-MM-dd HH:mm:ss.fff} [{Level:u3}] {Message:lj}{NewLine}{Exception}")
+
+    .WriteTo.File(
+
+        logPath,
+
+        retainedFileCountLimit: 30,
+
+        outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff} [{Level:u3}] {Message:lj}{NewLine}{Exception}")
+
     .CreateLogger();
 
 AppDomain.CurrentDomain.UnhandledException += (_, e) =>
@@ -356,6 +373,9 @@ var sqlLoader =
         Log.Information(
             "Starting Fugitives Consumption extraction...");
 
+        var failedConsumptionYears = new List<int>();
+        var failedEmissionYears = new List<int>();
+
 
         // Load Fugitives Consumption Data
 
@@ -367,10 +387,13 @@ var sqlLoader =
                 await refreshTask;
             }
 
-            Log.Information(
-                $"Extracting Fugitives Consumption for year {year}...");
+            try
+            {
+                Log.Information(
+                    "Extracting Fugitives Consumption for year {Year}...",
+                    year);
 
-            string requestToken = Volatile.Read(ref token);
+                string requestToken = Volatile.Read(ref token);
             List<ConsumptionRecord> consumptionRows;
 
             try
@@ -411,15 +434,25 @@ var sqlLoader =
                     $"Fugitives Consumption {year}: No records returned.");
             }
         }
+         catch (Exception ex)
+    {
+        Log.Error(
+            ex,
+            "Fugitives Consumption failed for year {Year}. Error: {Error}",
+            year,
+            ex.Message);
+        failedConsumptionYears.Add(year);
+    }
+}
 
-        Log.Information("Fugitives Consumption Extraction Completed.");
+    Log.Information("Fugitives Consumption Extraction Completed.");
 
 
 
 
-        // Load Fugitives Emission Files
+// Load Fugitives Emission Files
 
-        for (int year = minDate.Year; year <= maxDate.Year; year++)
+for (int year = minDate.Year; year <= maxDate.Year; year++)
         {
 
             if (refreshTask.IsFaulted)
@@ -427,10 +460,12 @@ var sqlLoader =
                 await refreshTask;
             }
 
-            Log.Information(
-                $"Extracting Fugitives Emission for year {year}...");
+            try
+            {
+                Log.Information(
+                    "Extracting Fugitives Emission for year {Year}...", year);
 
-            string requestToken = Volatile.Read(ref token);
+                string requestToken = Volatile.Read(ref token);
             List<EmissionRecord> emissionRows;
 
             try
@@ -471,10 +506,36 @@ var sqlLoader =
                     $"Fugitives Emission {year}: No records returned.");
             }
         }
+        catch (Exception ex)
+    {
+        Log.Error(
+            ex,
+            "Fugitives Emission failed for year {Year}. Error: {Error}",
+            year,
+            ex.Message);
+        failedEmissionYears.Add(year);
+    }
+}
+
+        Log.Information(
+            "========== Fugitives EXTRACTION SUMMARY ==========");
+
+Log.Warning(
+    "Failed Consumption Years: {Years}",
+    failedConsumptionYears.Count > 0
+        ? string.Join(", ", failedConsumptionYears)
+        : "None");
+
+Log.Warning(
+    "Failed Emission Years: {Years}",
+    failedEmissionYears.Count > 0
+        ? string.Join(", ", failedEmissionYears)
+        : "None");
 
 
-        // Final table
-        var FinalTableService =
+
+// Final table
+var FinalTableService =
             provider.GetRequiredService<FinalTableService>();
 
         await FinalTableService.LoadFinalTable();
