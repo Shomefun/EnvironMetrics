@@ -13,17 +13,33 @@ var configuration = new ConfigurationBuilder()
     .AddJsonFile("appsettings.json")
     .Build();
 
+// ---------- Serilog Setup ----------
+
+var runId = $"{DateTime.Now:yyyyMMdd-HHmmss-fff}";
+
+var logPath = Path.Combine(
+
+    "Logs",
+
+    $"Custom-extraction-{runId}.log");
+
+
+
 Log.Logger = new LoggerConfiguration()
-    .MinimumLevel.Information()
-    .Enrich.FromLogContext()
-    .WriteTo.Console()
-    .WriteTo.File(
-        "Logs/stationary-extraction.log",
-        rollingInterval: RollingInterval.Day,
-        retainedFileCountLimit: 30,
+
+     .MinimumLevel.Information()
+    .WriteTo.Console(
         outputTemplate:
-            "{Timestamp:yyyy-MM-dd HH:mm:ss.fff} [{Level:u3}] " +
-            "{Message:lj}{NewLine}{Exception}")
+            "{Timestamp:yyyy-MM-dd HH:mm:ss.fff} [{Level:u3}] {Message:lj}{NewLine}{Exception}")
+
+    .WriteTo.File(
+
+        logPath,
+
+        retainedFileCountLimit: 30,
+
+        outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff} [{Level:u3}] {Message:lj}{NewLine}{Exception}")
+
     .CreateLogger();
 
 AppDomain.CurrentDomain.UnhandledException += (_, e) =>
@@ -356,24 +372,27 @@ try
     Log.Information(
         "Starting Custom Consumption extraction...");
 
+        var failedConsumptionYears = new List<int>();
+        var failedEmissionYears = new List<int>();
 
 
+        // Load Custom Consumption Data
 
 
-    // Load Custom Consumption Data
-
-
-    for (int year = minDate.Year; year <= maxDate.Year; year++)
+        for (int year = minDate.Year; year <= maxDate.Year; year++)
     {
         if (refreshTask.IsFaulted)
         {
             await refreshTask;
         }
 
-        Log.Information(
-            $"Extracting Custom Consumption for year {year}...");
+            try
+            {
+                Log.Information(
+                    "Extracting Custom Consumption for year {Year}...",
+                    year);
 
-        string requestToken = Volatile.Read(ref token);
+                string requestToken = Volatile.Read(ref token);
         List<ConsumptionRecord> consumptionRows;
 
         try
@@ -413,16 +432,26 @@ try
             Log.Information(
                 $"Custom Consumption {year}: No records returned.");
         }
-    }
+            }
+            catch (Exception ex)
+            {
+                Log.Error(
+                    ex,
+                    "Custom Consumption failed for year {Year}. Error: {Error}",
+                    year,
+                    ex.Message);
+                failedConsumptionYears.Add(year);
+            }
+        }
 
-    Log.Information("Custom Consumption Extraction Completed.");
+        Log.Information("Custom Consumption Extraction Completed.");
 
 
 
 
-    // Load Custom Emission Files
+        // Load Custom Emission Files
 
-    for (int year = minDate.Year; year <= maxDate.Year; year++)
+        for (int year = minDate.Year; year <= maxDate.Year; year++)
     {
 
         if (refreshTask.IsFaulted)
@@ -430,10 +459,12 @@ try
             await refreshTask;
         }
 
-        Log.Information(
-            $"Extracting Custom Emission for year {year}...");
+            try
+            {
+                Log.Information(
+                    "Extracting Custom Emission for year {Year}...", year);
 
-        string requestToken = Volatile.Read(ref token);
+                string requestToken = Volatile.Read(ref token);
         List<EmissionRecord> emissionRows;
 
         try
@@ -473,9 +504,35 @@ try
             Log.Information(
                 $"Custom Emission {year}: No records returned.");
         }
-    }
-    // Final table
-    var FinalTableService =
+            }
+            catch (Exception ex)
+            {
+                Log.Error(
+                    ex,
+                    "Custom Emission failed for year {Year}. Error: {Error}",
+                    year,
+                    ex.Message);
+                failedEmissionYears.Add(year);
+            }
+        }
+
+        Log.Information(
+            "========== Custom EXTRACTION SUMMARY ==========");
+
+        Log.Warning(
+            "Failed Consumption Years: {Years}",
+            failedConsumptionYears.Count > 0
+                ? string.Join(", ", failedConsumptionYears)
+                : "None");
+
+        Log.Warning(
+            "Failed Emission Years: {Years}",
+            failedEmissionYears.Count > 0
+                ? string.Join(", ", failedEmissionYears)
+                : "None");
+
+        // Final table
+        var FinalTableService =
         provider.GetRequiredService<FinalTableService>();
 
     await FinalTableService.LoadFinalTable();
