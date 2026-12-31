@@ -13,10 +13,34 @@ var configuration = new ConfigurationBuilder()
 
 
 // ---------- Serilog Setup ----------
+
+var runId = $"{DateTime.Now:yyyyMMdd-HHmmss-fff}";
+
+var logPath = Path.Combine(
+
+    "Logs",
+
+    $"electricity_grid-extraction-{runId}.log");
+
+
+
 Log.Logger = new LoggerConfiguration()
-    .ReadFrom.Configuration(configuration)
-    .Enrich.FromLogContext()
+
+     .MinimumLevel.Information()
+    .WriteTo.Console(
+        outputTemplate:
+            "{Timestamp:yyyy-MM-dd HH:mm:ss.fff} [{Level:u3}] {Message:lj}{NewLine}{Exception}")
+
+    .WriteTo.File(
+
+        logPath,
+
+        retainedFileCountLimit: 30,
+
+        outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff} [{Level:u3}] {Message:lj}{NewLine}{Exception}")
+
     .CreateLogger();
+
 
 AppDomain.CurrentDomain.UnhandledException += (_, e) =>
     Log.Fatal(e.ExceptionObject as Exception, "Unhandled exception terminated the process.");
@@ -201,12 +225,12 @@ try
         $"ElectricityGrid date range: {minDate:yyyy-MM-dd} to {maxDate:yyyy-MM-dd}");
 
     Log.Warning(
-    "Truncating Stationary Fuel destination tables.");
+    "Truncating Electricity Grid destination tables.");
 
     await sqlLoader.TruncateElectricityGridTables();
 
     Log.Information(
-        "Stationary Fuel landing tables truncated successfully.");
+        "Electricity Grid landing tables truncated successfully.");
 
 
 
@@ -351,21 +375,27 @@ try
     Log.Information(
         "Starting ElectricityGrid Consumption extraction...");
 
+        var failedConsumptionYears = new List<int>();
+        var failedEmissionYears = new List<int>();
 
-    // Load ElectricityGrid Consumption Data
+
+        // Load ElectricityGrid Consumption Data
 
 
-    for (int year = minDate.Year; year <= maxDate.Year; year++)
+        for (int year = minDate.Year; year <= maxDate.Year; year++)
     {
         if (refreshTask.IsFaulted)
         {
             await refreshTask;
         }
 
-        Log.Information(
-            $"Extracting ElectricityGrid Consumption for year {year}...");
+            try
+            {
+                Log.Information(
+                    "Extracting Electricity Grid Consumption for year {Year}...",
+                    year);
 
-        string requestToken = Volatile.Read(ref token);
+                string requestToken = Volatile.Read(ref token);
         List<ConsumptionRecord> consumptionRows;
 
         try
@@ -405,16 +435,26 @@ try
             Log.Information(
                 $"ElectricityGrid Consumption {year}: No records returned.");
         }
-    }
+            }
+            catch (Exception ex)
+            {
+                Log.Error(
+                    ex,
+                    "Electricity Grid Consumption failed for year {Year}. Error: {Error}",
+                    year,
+                    ex.Message);
+                failedConsumptionYears.Add(year);
+            }
+        }
 
-    Log.Information("ElectricityGrid Consumption Extraction Completed.");
+        Log.Information("Electricity Grid Consumption Extraction Completed.");
 
 
 
 
-    // Load ElectricityGrid Emission Files
+        // Load ElectricityGrid Emission Files
 
-    for (int year = minDate.Year; year <= maxDate.Year; year++)
+        for (int year = minDate.Year; year <= maxDate.Year; year++)
     {
 
         if (refreshTask.IsFaulted)
@@ -422,10 +462,12 @@ try
             await refreshTask;
         }
 
-        Log.Information(
-            $"Extracting ElectricityGrid Emission for year {year}...");
+            try
+            {
+                Log.Information(
+                    "Extracting Electricity Grid Emission for year {Year}...", year);
 
-        string requestToken = Volatile.Read(ref token);
+                string requestToken = Volatile.Read(ref token);
         List<EmissionRecord> emissionRows;
 
         try
@@ -465,11 +507,35 @@ try
             Log.Information(
                 $"ElectricityGrid Emission {year}: No records returned.");
         }
-    }
+            }
+            catch (Exception ex)
+            {
+                Log.Error(
+                    ex,
+                    "Electricity Grid Emission failed for year {Year}. Error: {Error}",
+                    year,
+                    ex.Message);
+                failedEmissionYears.Add(year);
+            }
+        }
 
+        Log.Information(
+           "========== Electricity Grid EXTRACTION SUMMARY ==========");
 
-    // Final table
-    var ElectricityGridFinalService =
+        Log.Warning(
+            "Failed Consumption Years: {Years}",
+            failedConsumptionYears.Count > 0
+                ? string.Join(", ", failedConsumptionYears)
+                : "None");
+
+        Log.Warning(
+            "Failed Emission Years: {Years}",
+            failedEmissionYears.Count > 0
+                ? string.Join(", ", failedEmissionYears)
+                : "None");
+
+        // Final table
+        var ElectricityGridFinalService =
         provider.GetRequiredService<FinalTableService>();
 
     await ElectricityGridFinalService.LoadFinalTable();
@@ -483,7 +549,7 @@ try
         await refreshTask;
     }
 
-    // Still inside the new outer try.
+  
     Log.Information("Electricity Grid extraction job completed.");
 }
 catch (Exception ex)
