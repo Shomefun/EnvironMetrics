@@ -10,10 +10,34 @@ var configuration = new ConfigurationBuilder()
     .Build();
 
 // ---------- Serilog Setup ----------
+
+var runId = $"{DateTime.Now:yyyyMMdd-HHmmss-fff}";
+
+var logPath = Path.Combine(
+
+    "Logs",
+
+    $"non-electricitygrid-extraction-{runId}.log");
+
+
+
 Log.Logger = new LoggerConfiguration()
-    .ReadFrom.Configuration(configuration)
-    .Enrich.FromLogContext()
+
+     .MinimumLevel.Information()
+    .WriteTo.Console(
+        outputTemplate:
+            "{Timestamp:yyyy-MM-dd HH:mm:ss.fff} [{Level:u3}] {Message:lj}{NewLine}{Exception}")
+
+    .WriteTo.File(
+
+        logPath,
+
+        retainedFileCountLimit: 30,
+
+        outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff} [{Level:u3}] {Message:lj}{NewLine}{Exception}")
+
     .CreateLogger();
+
 
 AppDomain.CurrentDomain.UnhandledException += (_, e) =>
     Log.Fatal(e.ExceptionObject as Exception, "Unhandled exception terminated the process.");
@@ -259,7 +283,9 @@ try
                   {
                      await Task.Delay(TimeSpan.FromSeconds(5 * attempt));
                   }
-               }
+
+                        failedFileReasons[file.FileId] = ex.ToString();
+                    }
             }
             if (!success)
             {
@@ -312,6 +338,9 @@ try
         Log.Information(
             "Starting StationaryFuel Consumption extraction...");
 
+        var failedConsumptionYears = new List<int>();
+        var failedEmissionYears = new List<int>();
+
         // Load Non-Electricity Consumption Data
         for (int year = minDate.Year; year <= maxDate.Year; year++)
       {
@@ -320,46 +349,59 @@ try
             await refreshTask;
          }
 
-         Log.Information(
-             $"Extracting Non-Electricity Consumption for year {year}...");
+            try
+            {
+                Log.Information(
+                    "Extracting Non-Electricity Consumption for year {Year}...",
+                    year);
 
-         string requestToken = Volatile.Read(ref token);
-         List<ConsumptionRecord> consumptionRows;
-         try
-         {
-            consumptionRows = await apiService.GetElectricityNonGridConsumption(
-                requestToken,
-                year);
-         }
-         catch (HttpRequestException ex)
-             when (ex.StatusCode == HttpStatusCode.Unauthorized)
-         {
-            Log.Warning(
-                $"Non-Electricity Consumption {year} returned HTTP 401. " +
-                "Refreshing the token and retrying once...");
-            await RefreshTokenAsync(requestToken);
-            consumptionRows = await apiService.GetElectricityNonGridConsumption(
-                Volatile.Read(ref token),
-                year);
-         }
+                string requestToken = Volatile.Read(ref token);
+                List<ConsumptionRecord> consumptionRows;
+                try
+                {
+                    consumptionRows = await apiService.GetElectricityNonGridConsumption(
+                        requestToken,
+                        year);
+                }
+                catch (HttpRequestException ex)
+                    when (ex.StatusCode == HttpStatusCode.Unauthorized)
+                {
+                    Log.Warning(
+                        $"Non-Electricity Consumption {year} returned HTTP 401. " +
+                        "Refreshing the token and retrying once...");
+                    await RefreshTokenAsync(requestToken);
+                    consumptionRows = await apiService.GetElectricityNonGridConsumption(
+                        Volatile.Read(ref token),
+                        year);
+                }
 
-         Log.Information(
-             $"Non-Electricity Consumption {year}: " +
-             $"{consumptionRows.Count} records extracted.");
+                Log.Information(
+                    $"Non-Electricity Consumption {year}: " +
+                    $"{consumptionRows.Count} records extracted.");
 
-         if (consumptionRows.Count > 0)
-         {
-            await sqlLoader.InsertElectricityNonGridConsumption(consumptionRows);
-            Log.Information(
-                $"Non-Electricity Consumption {year}: " +
-                "Database insertion completed.");
-         }
-         else
-         {
-            Log.Information(
-                $"Non-Electricity Consumption {year}: No records returned.");
-         }
-      }
+                if (consumptionRows.Count > 0)
+                {
+                    await sqlLoader.InsertElectricityNonGridConsumption(consumptionRows);
+                    Log.Information(
+                        $"Non-Electricity Consumption {year}: " +
+                        "Database insertion completed.");
+                }
+                else
+                {
+                    Log.Information(
+                        $"Non-Electricity Consumption {year}: No records returned.");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Error(
+                    ex,
+                    "Non-Electricity Consumption failed for year {Year}. Error: {Error}",
+                    year,
+                    ex.Message);
+                failedConsumptionYears.Add(year);
+            }
+        }
 
       Log.Information("Non-Electricity Consumption Extraction Completed.");
 
@@ -371,49 +413,77 @@ try
             await refreshTask;
          }
 
-         Log.Information(
-             $"Extracting Non-Electricity Emission for year {year}...");
+            try
+            {
+                Log.Information(
+                    "Extracting Non-Electricity Emission for year {Year}...", year);
 
-         string requestToken = Volatile.Read(ref token);
-         List<EmissionRecord> emissionRows;
-         try
-         {
-            emissionRows = await apiService.GetElectricityNonGridEmission(
-                requestToken,
-                year);
-         }
-         catch (HttpRequestException ex)
-             when (ex.StatusCode == HttpStatusCode.Unauthorized)
-         {
-            Log.Warning(
-                $"Non-Electricity Emission {year} returned HTTP 401. " +
-                "Refreshing the token and retrying once...");
-            await RefreshTokenAsync(requestToken);
-            emissionRows = await apiService.GetElectricityNonGridEmission(
-                Volatile.Read(ref token),
-                year);
-         }
+                string requestToken = Volatile.Read(ref token);
+                List<EmissionRecord> emissionRows;
+                try
+                {
+                    emissionRows = await apiService.GetElectricityNonGridEmission(
+                        requestToken,
+                        year);
+                }
+                catch (HttpRequestException ex)
+                    when (ex.StatusCode == HttpStatusCode.Unauthorized)
+                {
+                    Log.Warning(
+                        $"Non-Electricity Emission {year} returned HTTP 401. " +
+                        "Refreshing the token and retrying once...");
+                    await RefreshTokenAsync(requestToken);
+                    emissionRows = await apiService.GetElectricityNonGridEmission(
+                        Volatile.Read(ref token),
+                        year);
+                }
 
-         Log.Information(
-             $"Non-Electricity Emission {year}: " +
-             $"{emissionRows.Count} records extracted.");
+                Log.Information(
+                    $"Non-Electricity Emission {year}: " +
+                    $"{emissionRows.Count} records extracted.");
 
-         if (emissionRows.Count > 0)
-         {
-            await sqlLoader.InsertElectricityNonGridEmissions(emissionRows);
-            Log.Information(
-                $"Non-Electricity Emission {year}: " +
-                "Database insertion completed.");
-         }
-         else
-         {
-            Log.Information(
-                $"Non-Electricity Emission {year}: No records returned.");
-         }
-      }
+                if (emissionRows.Count > 0)
+                {
+                    await sqlLoader.InsertElectricityNonGridEmissions(emissionRows);
+                    Log.Information(
+                        $"Non-Electricity Emission {year}: " +
+                        "Database insertion completed.");
+                }
+                else
+                {
+                    Log.Information(
+                        $"Non-Electricity Emission {year}: No records returned.");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Error(
+                    ex,
+                    "Non-Electricity Emission failed for year {Year}. Error: {Error}",
+                    year,
+                    ex.Message);
+                failedEmissionYears.Add(year);
+            }
+        }
 
-      // Final table
-      var FinalTableService =
+        Log.Information(
+         "========== Non-Electricity EXTRACTION SUMMARY ==========");
+
+        Log.Warning(
+            "Failed Consumption Years: {Years}",
+            failedConsumptionYears.Count > 0
+                ? string.Join(", ", failedConsumptionYears)
+                : "None");
+
+        Log.Warning(
+            "Failed Emission Years: {Years}",
+            failedEmissionYears.Count > 0
+                ? string.Join(", ", failedEmissionYears)
+                : "None");
+
+
+        // Final table
+        var FinalTableService =
           provider.GetRequiredService<FinalTableService>();
       await FinalTableService.LoadFinalTable();
       Log.Information("Non-Electricity staging table loaded successfully.");
@@ -425,7 +495,7 @@ try
       await refreshTask;
    }
 
-   Log.Information("Non-electricity grid extraction job completed.");
+  
 }
 catch (Exception ex)
 {
