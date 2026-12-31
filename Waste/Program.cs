@@ -14,18 +14,42 @@ var configuration = new ConfigurationBuilder()
     .AddJsonFile("appsettings.json")
     .Build();
 
-
 // ---------- Serilog Setup ----------
-Log.Logger = new LoggerConfiguration()
-    .ReadFrom.Configuration(configuration)
-    .Enrich.FromLogContext()
-    .CreateLogger();
 
+var runId = $"{DateTime.Now:yyyyMMdd-HHmmss-fff}";
+
+var logPath = Path.Combine(
+
+    "Logs",
+
+    $"Waste-extraction-{runId}.log");
+
+
+
+Log.Logger = new LoggerConfiguration()
+
+     .MinimumLevel.Information()
+    .WriteTo.Console(
+        outputTemplate:
+            "{Timestamp:yyyy-MM-dd HH:mm:ss.fff} [{Level:u3}] {Message:lj}{NewLine}{Exception}")
+
+    .WriteTo.File(
+
+        logPath,
+
+        retainedFileCountLimit: 30,
+
+        outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff} [{Level:u3}] {Message:lj}{NewLine}{Exception}")
+
+    .CreateLogger();
 AppDomain.CurrentDomain.UnhandledException += (_, e) =>
     Log.Fatal(e.ExceptionObject as Exception, "Unhandled exception terminated the process.");
 
+try
+{
+    Log.Information("Waste extraction job started.");
 
-var services = new ServiceCollection();
+    var services = new ServiceCollection();
 
 services.AddTransient<FinalTableService>();
 
@@ -351,21 +375,27 @@ try
     Log.Information(
         "Starting Waste Consumption extraction...");
 
+        var failedConsumptionYears = new List<int>();
+        var failedEmissionYears = new List<int>();
 
-    // Load Waste Consumption Data
+
+        // Load Waste Consumption Data
 
 
-    for (int year = minDate.Year; year <= maxDate.Year; year++)
+        for (int year = minDate.Year; year <= maxDate.Year; year++)
     {
         if (refreshTask.IsFaulted)
         {
             await refreshTask;
         }
 
-        Log.Information(
-            $"Extracting Waste Consumption for year {year}...");
+            try
+            {
+                Log.Information(
+                    "Extracting Waste Consumption for year {Year}...",
+                    year);
 
-        string requestToken = Volatile.Read(ref token);
+                string requestToken = Volatile.Read(ref token);
         List<ConsumptionRecord> consumptionRows;
 
         try
@@ -405,16 +435,26 @@ try
             Log.Information(
                 $"Waste Consumption {year}: No records returned.");
         }
-    }
+            }
+            catch (Exception ex)
+            {
+                Log.Error(
+                    ex,
+                    "Waste Consumption failed for year {Year}. Error: {Error}",
+                    year,
+                    ex.Message);
+                failedConsumptionYears.Add(year);
+            }
+        }
 
-    Log.Information("Waste Consumption Extraction Completed.");
+        Log.Information("Waste Consumption Extraction Completed.");
 
 
 
 
-    // Load Waste Emission Files
+        // Load Waste Emission Files
 
-    for (int year = minDate.Year; year <= maxDate.Year; year++)
+        for (int year = minDate.Year; year <= maxDate.Year; year++)
     {
 
         if (refreshTask.IsFaulted)
@@ -422,10 +462,12 @@ try
             await refreshTask;
         }
 
-        Log.Information(
-            $"Extracting Waste Emission for year {year}...");
+            try
+            {
+                Log.Information(
+                    "Extracting Waste Emission for year {Year}...", year);
 
-        string requestToken = Volatile.Read(ref token);
+                string requestToken = Volatile.Read(ref token);
         List<EmissionRecord> emissionRows;
 
         try
@@ -465,24 +507,62 @@ try
             Log.Information(
                 $"Waste Emission {year}: No records returned.");
         }
-    }
+            }
+            catch (Exception ex)
+            {
+                Log.Error(
+                    ex,
+                    "Waste Emission failed for year {Year}. Error: {Error}",
+                    year,
+                    ex.Message);
+                failedEmissionYears.Add(year);
+            }
+        }
+
+        Log.Information(
+            "========== Waste EXTRACTION SUMMARY ==========");
+
+        Log.Warning(
+            "Failed Consumption Years: {Years}",
+            failedConsumptionYears.Count > 0
+                ? string.Join(", ", failedConsumptionYears)
+                : "None");
+
+        Log.Warning(
+            "Failed Emission Years: {Years}",
+            failedEmissionYears.Count > 0
+                ? string.Join(", ", failedEmissionYears)
+                : "None");
 
 
-    // Final table
-    var WasteFinalService =
+        // Final table
+        var WasteFinalService =
         provider.GetRequiredService<FinalTableService>();
 
     await WasteFinalService.LoadFinalTable();
 
-    Log.Information("Waste staging table loaded successfully.");
+        Log.Information("Waste staging table loaded successfully.");
+    }
+    finally
+    {
+
+        refreshCancellation.Cancel();
+        await refreshTask;
+    }
+
+
+    Log.Information("Waste extraction job completed.");
 }
 catch (Exception ex)
 {
-    Log.Fatal(ex, "Waste Extraction job terminated due to an unhandled exception.");
+    Log.Fatal(
+        ex,
+        "Waste extraction job terminated due to an unhandled exception.");
+
     Environment.ExitCode = 1;
 }
 finally
 {
-    Log.Information("Waste Extraction job finished.");
+    Log.Information("Waste extraction job finished.");
     Log.CloseAndFlush();
 }
