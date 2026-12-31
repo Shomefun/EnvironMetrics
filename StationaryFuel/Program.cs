@@ -1,4 +1,5 @@
-﻿using Microsoft.Extensions.Configuration;
+﻿using DocumentFormat.OpenXml.Bibliography;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Serilog;
 using Stationary_Fuel_extraction.Models;
@@ -8,22 +9,35 @@ using System.Net;
 var configuration = new ConfigurationBuilder()
     .AddJsonFile("appsettings.json")
     .Build();
+// ---------- Serilog Setup ----------
 
+var runId = $"{DateTime.Now:yyyyMMdd-HHmmss-fff}";
+
+var logPath = Path.Combine(
+
+    "Logs",
+
+    $"StationaryFuel-extraction-{runId}.log");
 
 
 
 Log.Logger = new LoggerConfiguration()
-    .MinimumLevel.Information()
-    .Enrich.FromLogContext()
-    .WriteTo.Console()
-    .WriteTo.File(
-        "Logs/stationary-extraction.log",
-        rollingInterval: RollingInterval.Day,
-        retainedFileCountLimit: 30,
+
+     .MinimumLevel.Information()
+    .WriteTo.Console(
         outputTemplate:
-            "{Timestamp:yyyy-MM-dd HH:mm:ss.fff} [{Level:u3}] " +
-            "{Message:lj}{NewLine}{Exception}")
+            "{Timestamp:yyyy-MM-dd HH:mm:ss.fff} [{Level:u3}] {Message:lj}{NewLine}{Exception}")
+
+    .WriteTo.File(
+
+        logPath,
+
+        retainedFileCountLimit: 30,
+
+        outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff} [{Level:u3}] {Message:lj}{NewLine}{Exception}")
+
     .CreateLogger();
+
 
 AppDomain.CurrentDomain.UnhandledException += (_, e) =>
     Log.Fatal(
@@ -301,7 +315,8 @@ try
                     {
                         await Task.Delay(TimeSpan.FromSeconds(5 * attempt));
                     }
-                }
+                        failedFileReasons[file.FileId] = ex.ToString();
+                    }
                 }
 
             if (!success)
@@ -309,7 +324,8 @@ try
                 failedFileIds.Add(file.FileId);
                 failedCount++;
             }
-        }
+                
+            }
 
         Log.Information($"Batch {batchNumber} completed.");
     }
@@ -360,125 +376,168 @@ try
     Log.Information(
         "Starting StationaryFuel Consumption extraction...");
 
+        var failedConsumptionYears = new List<int>();
+        var failedEmissionYears = new List<int>();
 
-    // Load StationaryFuel Consumption Data
+
+        // Load StationaryFuel Consumption Data
 
 
-    for (int year = minDate.Year; year <= maxDate.Year; year++)
-    {
-        if (refreshTask.IsFaulted)
+        for (int year = minDate.Year; year <= maxDate.Year; year++)
         {
-            await refreshTask;
-        }
+            if (refreshTask.IsFaulted)
+            {
+                await refreshTask;
+            }
 
-        Log.Information(
-            $"Extracting StationaryFuel Consumption for year {year}...");
+            try
+            {
+                Log.Information(
+                    "Extracting StationaryFuel Consumption for year {Year}...",
+                    year);
 
-        string requestToken = Volatile.Read(ref token);
-        List<ConsumptionRecord> consumptionRows;
+                string requestToken = Volatile.Read(ref token);
+            List<ConsumptionRecord> consumptionRows;
 
-        try
-        {
-            consumptionRows = await apiService.GetStationaryFuelConsumption(
-                requestToken,
-                year);
-        }
-        catch (HttpRequestException ex)
-            when (ex.StatusCode == HttpStatusCode.Unauthorized)
-        {
-            Log.Warning(
-                $"StationaryFuel Consumption {year} returned HTTP 401. " +
-                "Refreshing the token and retrying once...");
+            try
+            {
+                consumptionRows = await apiService.GetStationaryFuelConsumption(
+                    requestToken,
+                    year);
+            }
+            catch (HttpRequestException ex)
+                when (ex.StatusCode == HttpStatusCode.Unauthorized)
+            {
+                Log.Warning(
+                    $"StationaryFuel Consumption {year} returned HTTP 401. " +
+                    "Refreshing the token and retrying once...");
 
-            await RefreshTokenAsync(requestToken);
+                await RefreshTokenAsync(requestToken);
 
-            consumptionRows = await apiService.GetStationaryFuelConsumption(
-                Volatile.Read(ref token),
-                year);
-        }
-
-        Log.Information(
-            $"StationaryFuel Consumption {year}: " +
-            $"{consumptionRows.Count} records extracted.");
-
-        if (consumptionRows.Count > 0)
-        {
-            await sqlLoader.InsertStationaryFuelConsumption(consumptionRows);
+                consumptionRows = await apiService.GetStationaryFuelConsumption(
+                    Volatile.Read(ref token),
+                    year);
+            }
 
             Log.Information(
                 $"StationaryFuel Consumption {year}: " +
-                "Database insertion completed.");
+                $"{consumptionRows.Count} records extracted.");
+
+            if (consumptionRows.Count > 0)
+            {
+                await sqlLoader.InsertStationaryFuelConsumption(consumptionRows);
+
+                Log.Information(
+                    $"StationaryFuel Consumption {year}: " +
+                    "Database insertion completed.");
+            }
+            else
+            {
+                Log.Information(
+                    $"StationaryFuel Consumption {year}: No records returned.");
+            }
         }
-        else
-        {
-            Log.Information(
-                $"StationaryFuel Consumption {year}: No records returned.");
-        }
+         catch (Exception ex)
+    {
+        Log.Error(
+            ex,
+            "StationaryFuel Consumption failed for year {Year}. Error: {Error}",
+            year,
+            ex.Message);
+        failedConsumptionYears.Add(year);
     }
+}
 
     Log.Information("StationaryFuel Consumption Extraction Completed.");
 
 
 
 
-    // Load StationaryFuel Emission Files
+        // Load StationaryFuel Emission Files
 
-    for (int year = minDate.Year; year <= maxDate.Year; year++)
-    {
-
-        if (refreshTask.IsFaulted)
+        for (int year = minDate.Year; year <= maxDate.Year; year++)
         {
-            await refreshTask;
-        }
 
-        Log.Information(
-            $"Extracting StationaryFuel Emission for year {year}...");
+            if (refreshTask.IsFaulted)
+            {
+                await refreshTask;
+            }
 
-        string requestToken = Volatile.Read(ref token);
-        List<EmissionRecord> emissionRows;
+            try
+            {
+                Log.Information(
+                    "Extracting StationaryFuel Emission for year {Year}...", year);
 
-        try
-        {
-            emissionRows = await apiService.GetStationaryFuelEmission(
-                requestToken,
-                year);
-        }
-        catch (HttpRequestException ex)
-            when (ex.StatusCode == HttpStatusCode.Unauthorized)
-        {
-            Log.Warning(
-                $"StationaryFuel Emission {year} returned HTTP 401. " +
-                "Refreshing the token and retrying once...");
+                string requestToken = Volatile.Read(ref token);
+            List<EmissionRecord> emissionRows;
 
-            await RefreshTokenAsync(requestToken);
+            try
+            {
+                emissionRows = await apiService.GetStationaryFuelEmission(
+                    requestToken,
+                    year);
+            }
+            catch (HttpRequestException ex)
+                when (ex.StatusCode == HttpStatusCode.Unauthorized)
+            {
+                Log.Warning(
+                    $"StationaryFuel Emission {year} returned HTTP 401. " +
+                    "Refreshing the token and retrying once...");
 
-            emissionRows = await apiService.GetStationaryFuelEmission(
-                Volatile.Read(ref token),
-                year);
-        }
+                await RefreshTokenAsync(requestToken);
 
-        Log.Information(
-            $"StationaryFuel Emission {year}: " +
-            $"{emissionRows.Count} records extracted.");
-
-        if (emissionRows.Count > 0)
-        {
-            await sqlLoader.InsertStationaryFuelEmissions(emissionRows);
+                emissionRows = await apiService.GetStationaryFuelEmission(
+                    Volatile.Read(ref token),
+                    year);
+            }
 
             Log.Information(
                 $"StationaryFuel Emission {year}: " +
-                "Database insertion completed.");
+                $"{emissionRows.Count} records extracted.");
+
+            if (emissionRows.Count > 0)
+            {
+                await sqlLoader.InsertStationaryFuelEmissions(emissionRows);
+
+                Log.Information(
+                    $"StationaryFuel Emission {year}: " +
+                    "Database insertion completed.");
+            }
+            else
+            {
+                Log.Information(
+                    $"StationaryFuel Emission {year}: No records returned.");
+            }
         }
-        else
-        {
-            Log.Information(
-                $"StationaryFuel Emission {year}: No records returned.");
-        }
+        catch (Exception ex)
+    {
+        Log.Error(
+            ex,
+            "StationaryFuel Emission failed for year {Year}. Error: {Error}",
+            year,
+            ex.Message);
+        failedEmissionYears.Add(year);
     }
+}
+
+        Log.Information(
+            "========== StationaryFuel EXTRACTION SUMMARY ==========");
+
+        Log.Warning(
+            "Failed Consumption Years: {Years}",
+            failedConsumptionYears.Count > 0
+                ? string.Join(", ", failedConsumptionYears)
+                : "None");
+
+        Log.Warning(
+            "Failed Emission Years: {Years}",
+            failedEmissionYears.Count > 0
+                ? string.Join(", ", failedEmissionYears)
+                : "None");
 
 
-    // Final table
-    var FinalTableService =
+        // Final table
+        var FinalTableService =
         provider.GetRequiredService<FinalTableService>();
 
     await FinalTableService.LoadFinalTable();
