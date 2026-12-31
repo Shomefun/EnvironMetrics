@@ -15,20 +15,47 @@ var configuration = new ConfigurationBuilder()
 string logDirectory = Path.Combine(AppContext.BaseDirectory, "Logs");
 Directory.CreateDirectory(logDirectory);
 
-Log.Logger = new LoggerConfiguration()
-    .MinimumLevel.Information()
-    .Enrich.FromLogContext()
-    .WriteTo.Console()
-    .WriteTo.File(
-        Path.Combine(logDirectory, "heatnsteam.log"),
-        rollingInterval: RollingInterval.Day,
-        retainedFileCountLimit: 30,
-        outputTemplate:
-            "{Timestamp:yyyy-MM-dd HH:mm:ss.fff} [{Level:u3}] " +
-            "{Message:lj}{NewLine}{Exception}")
-    .CreateLogger();
 
-Console.WriteLine($"Heatnsteam log directory: {logDirectory}");
+//----------Serilog Setup----------
+
+//Log.Logger = new LoggerConfiguration()
+
+//    .ReadFrom.Configuration(configuration)
+
+//    .Enrich.FromLogContext()
+
+//    .CreateLogger();
+
+
+
+// ---------- Serilog Setup ----------
+
+var runId = $"{DateTime.Now:yyyyMMdd-HHmmss-fff}";
+
+var logPath = Path.Combine(
+
+    "Logs",
+
+    $"Heatnsteam-extraction-{runId}.log");
+
+
+
+Log.Logger = new LoggerConfiguration()
+
+     .MinimumLevel.Information()
+    .WriteTo.Console(
+        outputTemplate:
+            "{Timestamp:yyyy-MM-dd HH:mm:ss.fff} [{Level:u3}] {Message:lj}{NewLine}{Exception}")
+
+    .WriteTo.File(
+
+        logPath,
+
+        retainedFileCountLimit: 30,
+
+        outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff} [{Level:u3}] {Message:lj}{NewLine}{Exception}")
+
+    .CreateLogger();
 
 AppDomain.CurrentDomain.UnhandledException += (_, e) =>
     Log.Fatal(e.ExceptionObject as Exception, "Unhandled exception terminated the process.");
@@ -284,8 +311,7 @@ try
                         ex,
                         "FileId {FileId}, attempt {Attempt} failed.",file.FileId, attempt);
 
-                        failedFileReasons[file.FileId] = ex.Message;
-
+                       
                         if (ex.Message.Contains(
                         "Token expired",
                         StringComparison.OrdinalIgnoreCase))
@@ -297,7 +323,9 @@ try
                     {
                         await Task.Delay(TimeSpan.FromSeconds(5 * attempt));
                     }
-                }
+
+                        failedFileReasons[file.FileId] = ex.ToString();
+                    }
             }
 
             if (!success)
@@ -355,61 +383,77 @@ try
     Log.Information(
         "Starting Heatnsteam Consumption extraction...");
 
+        var failedConsumptionYears = new List<int>();
+        var failedEmissionYears = new List<int>();
 
-    // Load Heatnsteam Consumption Data
+
+        // Load Heatnsteam Consumption Data
 
 
-    for (int year = minDate.Year; year <= maxDate.Year; year++)
+        for (int year = minDate.Year; year <= maxDate.Year; year++)
     {
         if (refreshTask.IsFaulted)
         {
             await refreshTask;
         }
 
-        Log.Information(
-            $"Extracting Heatnsteam Consumption for year {year}...");
+            try
+            {
+                Log.Information(
+                    "Extracting HeatnSteam Consumption for year {Year}...",
+                    year);
 
-        string requestToken = Volatile.Read(ref token);
-        List<ConsumptionRecord> consumptionRows;
+                string requestToken = Volatile.Read(ref token);
+                List<ConsumptionRecord> consumptionRows;
 
-        try
-        {
-            consumptionRows = await apiService.GetHeatnsteamConsumption(
-                requestToken,
-                year);
+                try
+                {
+                    consumptionRows = await apiService.GetHeatnsteamConsumption(
+                        requestToken,
+                        year);
+                }
+                catch (HttpRequestException ex)
+                    when (ex.StatusCode == HttpStatusCode.Unauthorized)
+                {
+                    Log.Warning(
+                        $"Heatnsteam Consumption {year} returned HTTP 401. " +
+                        "Refreshing the token and retrying once...");
+
+                    await RefreshTokenAsync(requestToken);
+
+                    consumptionRows = await apiService.GetHeatnsteamConsumption(
+                        Volatile.Read(ref token),
+                        year);
+                }
+
+                Log.Information(
+                    $"Heatnsteam Consumption {year}: " +
+                    $"{consumptionRows.Count} records extracted.");
+
+                if (consumptionRows.Count > 0)
+                {
+                    await sqlLoader.InsertHeatConsumption(consumptionRows);
+
+                    Log.Information(
+                        $"Heatnsteam Consumption {year}: " +
+                        "Database insertion completed.");
+                }
+                else
+                {
+                    Log.Information(
+                        $"Heatnsteam Consumption {year}: No records returned.");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Error(
+                    ex,
+                    "HeatnSteam Consumption failed for year {Year}. Error: {Error}",
+                    year,
+                    ex.Message);
+                failedConsumptionYears.Add(year);
+            }
         }
-        catch (HttpRequestException ex)
-            when (ex.StatusCode == HttpStatusCode.Unauthorized)
-        {
-            Log.Warning(
-                $"Heatnsteam Consumption {year} returned HTTP 401. " +
-                "Refreshing the token and retrying once...");
-
-            await RefreshTokenAsync(requestToken);
-
-            consumptionRows = await apiService.GetHeatnsteamConsumption(
-                Volatile.Read(ref token),
-                year);
-        }
-
-        Log.Information(
-            $"Heatnsteam Consumption {year}: " +
-            $"{consumptionRows.Count} records extracted.");
-
-        if (consumptionRows.Count > 0)
-        {
-            await sqlLoader.InsertHeatConsumption(consumptionRows);
-
-            Log.Information(
-                $"Heatnsteam Consumption {year}: " +
-                "Database insertion completed.");
-        }
-        else
-        {
-            Log.Information(
-                $"Heatnsteam Consumption {year}: No records returned.");
-        }
-    }
 
     Log.Information("Heatnsteam Consumption Extraction Completed.");
 
@@ -425,54 +469,83 @@ try
             await refreshTask;
         }
 
+            try
+            {
+                Log.Information(
+                    "Extracting HeatnSteam Emission for year {Year}...", year);
+
+                string requestToken = Volatile.Read(ref token);
+                List<EmissionRecord> emissionRows;
+
+                try
+                {
+                    emissionRows = await apiService.GetHeatnsteamEmission(
+                        requestToken,
+                        year);
+                }
+                catch (HttpRequestException ex)
+                    when (ex.StatusCode == HttpStatusCode.Unauthorized)
+                {
+                    Log.Warning(
+                        $"Heatnsteam Emission {year} returned HTTP 401. " +
+                        "Refreshing the token and retrying once...");
+
+                    await RefreshTokenAsync(requestToken);
+
+                    emissionRows = await apiService.GetHeatnsteamEmission(
+                        Volatile.Read(ref token),
+                        year);
+                }
+
+                Log.Information(
+                    $"Heatnsteam Emission {year}: " +
+                    $"{emissionRows.Count} records extracted.");
+
+                if (emissionRows.Count > 0)
+                {
+                    await sqlLoader.InsertHeatAndSteamEmissions(emissionRows);
+
+                    Log.Information(
+                        $"Heatnsteam Emission {year}: " +
+                        "Database insertion completed.");
+                }
+                else
+                {
+                    Log.Information(
+                        $"Heatnsteam Emission {year}: No records returned.");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Error(
+                    ex,
+                    "HeatnSteam Emission failed for year {Year}. Error: {Error}",
+                    year,
+                    ex.Message);
+
+                failedEmissionYears.Add(year);
+            }
+        }
+
+
         Log.Information(
-            $"Extracting Heatnsteam Emission for year {year}...");
+        "========== HeatnSteam EXTRACTION SUMMARY ==========");
 
-        string requestToken = Volatile.Read(ref token);
-        List<EmissionRecord> emissionRows;
+        Log.Warning(
+            "Failed Consumption Years: {Years}",
+            failedConsumptionYears.Count > 0
+                ? string.Join(", ", failedConsumptionYears)
+                : "None");
 
-        try
-        {
-            emissionRows = await apiService.GetHeatnsteamEmission(
-                requestToken,
-                year);
-        }
-        catch (HttpRequestException ex)
-            when (ex.StatusCode == HttpStatusCode.Unauthorized)
-        {
-            Log.Warning(
-                $"Heatnsteam Emission {year} returned HTTP 401. " +
-                "Refreshing the token and retrying once...");
-
-            await RefreshTokenAsync(requestToken);
-
-            emissionRows = await apiService.GetHeatnsteamEmission(
-                Volatile.Read(ref token),
-                year);
-        }
-
-        Log.Information(
-            $"Heatnsteam Emission {year}: " +
-            $"{emissionRows.Count} records extracted.");
-
-        if (emissionRows.Count > 0)
-        {
-            await sqlLoader.InsertHeatAndSteamEmissions(emissionRows);
-
-            Log.Information(
-                $"Heatnsteam Emission {year}: " +
-                "Database insertion completed.");
-        }
-        else
-        {
-            Log.Information(
-                $"Heatnsteam Emission {year}: No records returned.");
-        }
-    }
+        Log.Warning(
+            "Failed Emission Years: {Years}",
+            failedEmissionYears.Count > 0
+                ? string.Join(", ", failedEmissionYears)
+                : "None");
 
 
-    // Final table
-    var HeatnsteamFinalService =
+        // Final table
+        var HeatnsteamFinalService =
         provider.GetRequiredService<FinalTableService>();
 
     await HeatnsteamFinalService.LoadFinalTable();
@@ -485,7 +558,7 @@ finally
     await refreshTask;
 }
    
-    Log.Information("Heatnsteam extraction job completed.");
+    
 }
 catch (Exception ex)
 {
