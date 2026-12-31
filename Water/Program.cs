@@ -10,13 +10,34 @@ using Water_extraction.Services;
 var configuration = new ConfigurationBuilder()
     .AddJsonFile("appsettings.json")
     .Build();
-
 // ---------- Serilog Setup ----------
-Log.Logger = new LoggerConfiguration()
-    .ReadFrom.Configuration(configuration)
-    .Enrich.FromLogContext()
-    .CreateLogger();
 
+var runId = $"{DateTime.Now:yyyyMMdd-HHmmss-fff}";
+
+var logPath = Path.Combine(
+
+    "Logs",
+
+    $"Water-extraction-{runId}.log");
+
+
+
+Log.Logger = new LoggerConfiguration()
+
+     .MinimumLevel.Information()
+    .WriteTo.Console(
+        outputTemplate:
+            "{Timestamp:yyyy-MM-dd HH:mm:ss.fff} [{Level:u3}] {Message:lj}{NewLine}{Exception}")
+
+    .WriteTo.File(
+
+        logPath,
+
+        retainedFileCountLimit: 30,
+
+        outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff} [{Level:u3}] {Message:lj}{NewLine}{Exception}")
+
+    .CreateLogger();
 AppDomain.CurrentDomain.UnhandledException += (_, e) =>
     Log.Fatal(e.ExceptionObject as Exception, "Unhandled exception terminated the process.");
 
@@ -307,6 +328,10 @@ try
         Log.Information(
             "Starting Water Consumption extraction...");
 
+        var failedConsumptionYears = new List<int>();
+        var failedEmissionYears = new List<int>();
+
+
         // Load Water Consumption Data
         for (int year = minYear; year <= maxYear; year++)
         {
@@ -315,8 +340,13 @@ try
               await refreshTask;
            }
 
-           Log.Information("Extracting Water Consumption for year {Year}...", year);
-           string requestToken = Volatile.Read(ref token);
+
+            try
+            {
+                Log.Information(
+                    "Extracting Water Consumption for year {Year}...",
+                    year);
+                string requestToken = Volatile.Read(ref token);
            List<ConsumptionRecord> consumptionRows;
 
            try
@@ -349,6 +379,16 @@ try
            {
               Log.Information("Water Consumption {Year}: No records returned.", year);
            }
+            }
+            catch (Exception ex)
+            {
+                Log.Error(
+                    ex,
+                    "Water Consumption failed for year {Year}. Error: {Error}",
+                    year,
+                    ex.Message);
+                failedConsumptionYears.Add(year);
+            }
         }
 
         Log.Information("Water Consumption Extraction Completed.");
@@ -361,8 +401,12 @@ try
               await refreshTask;
            }
 
-           Log.Information("Extracting Water Emission for year {Year}...", year);
-           string requestToken = Volatile.Read(ref token);
+
+            try
+            {
+                Log.Information(
+                    "Extracting Water Emission for year {Year}...", year);
+                string requestToken = Volatile.Read(ref token);
            List<EmissionRecord> emissionRows;
 
            try
@@ -395,7 +439,32 @@ try
            {
               Log.Information("Water Emission {Year}: No records returned.", year);
            }
+            }
+            catch (Exception ex)
+            {
+                Log.Error(
+                    ex,
+                    "Water Emission failed for year {Year}. Error: {Error}",
+                    year,
+                    ex.Message);
+                failedEmissionYears.Add(year);
+            }
         }
+
+        Log.Information(
+            "========== Water EXTRACTION SUMMARY ==========");
+
+        Log.Warning(
+            "Failed Consumption Years: {Years}",
+            failedConsumptionYears.Count > 0
+                ? string.Join(", ", failedConsumptionYears)
+                : "None");
+
+        Log.Warning(
+            "Failed Emission Years: {Years}",
+            failedEmissionYears.Count > 0
+                ? string.Join(", ", failedEmissionYears)
+                : "None");
 
         // Final table
         var waterFinalService =
